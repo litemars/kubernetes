@@ -687,6 +687,10 @@ func Test_nodePlugin_Admit(t *testing.T) {
 	}}
 	checkNilError(t, pcrPodIndex.Add(v1PodWrongSignerPCRVolume))
 
+	replacement := coremypod.DeepCopy()
+	replacement.UID = "replacement-uid"
+	replacement.Spec.NodeName = "othernode"
+
 	tests := []admitTestCase{
 		// Mirror pods bound to us
 		{
@@ -704,7 +708,7 @@ func Test_nodePlugin_Admit(t *testing.T) {
 		{
 			name:       "allow delete of mirror pod bound to self",
 			podsGetter: existingPods,
-			attributes: admission.NewAttributesRecord(nil, nil, podKind, coremymirrorpod.Namespace, coremymirrorpod.Name, podResource, "", admission.Delete, &metav1.DeleteOptions{}, false, mynode),
+			attributes: admission.NewAttributesRecord(nil, coremymirrorpod, podKind, coremymirrorpod.Namespace, coremymirrorpod.Name, podResource, "", admission.Delete, &metav1.DeleteOptions{}, false, mynode),
 			err:        "",
 		},
 		{
@@ -766,7 +770,7 @@ func Test_nodePlugin_Admit(t *testing.T) {
 		{
 			name:       "forbid delete of mirror pod bound to another",
 			podsGetter: existingPods,
-			attributes: admission.NewAttributesRecord(nil, nil, podKind, coreothermirrorpod.Namespace, coreothermirrorpod.Name, podResource, "", admission.Delete, &metav1.DeleteOptions{}, false, mynode),
+			attributes: admission.NewAttributesRecord(nil, coreothermirrorpod, podKind, coreothermirrorpod.Namespace, coreothermirrorpod.Name, podResource, "", admission.Delete, &metav1.DeleteOptions{}, false, mynode),
 			err:        "spec.nodeName set to itself",
 		},
 		{
@@ -828,7 +832,7 @@ func Test_nodePlugin_Admit(t *testing.T) {
 		{
 			name:       "forbid delete of mirror pod unbound",
 			podsGetter: existingPods,
-			attributes: admission.NewAttributesRecord(nil, nil, podKind, coreunboundmirrorpod.Namespace, coreunboundmirrorpod.Name, podResource, "", admission.Delete, &metav1.DeleteOptions{}, false, mynode),
+			attributes: admission.NewAttributesRecord(nil, coreunboundmirrorpod, podKind, coreunboundmirrorpod.Namespace, coreunboundmirrorpod.Name, podResource, "", admission.Delete, &metav1.DeleteOptions{}, false, mynode),
 			err:        "spec.nodeName set to itself",
 		},
 		{
@@ -890,7 +894,7 @@ func Test_nodePlugin_Admit(t *testing.T) {
 		{
 			name:       "allow delete of normal pod bound to self",
 			podsGetter: existingPods,
-			attributes: admission.NewAttributesRecord(nil, nil, podKind, coremypod.Namespace, coremypod.Name, podResource, "", admission.Delete, &metav1.DeleteOptions{}, false, mynode),
+			attributes: admission.NewAttributesRecord(nil, coremypod, podKind, coremypod.Namespace, coremypod.Name, podResource, "", admission.Delete, &metav1.DeleteOptions{}, false, mynode),
 			err:        "",
 		},
 		{
@@ -970,7 +974,7 @@ func Test_nodePlugin_Admit(t *testing.T) {
 		{
 			name:       "forbid delete of normal pod bound to another",
 			podsGetter: existingPods,
-			attributes: admission.NewAttributesRecord(nil, nil, podKind, coreotherpod.Namespace, coreotherpod.Name, podResource, "", admission.Delete, &metav1.UpdateOptions{}, false, mynode),
+			attributes: admission.NewAttributesRecord(nil, coreotherpod, podKind, coreotherpod.Namespace, coreotherpod.Name, podResource, "", admission.Delete, &metav1.DeleteOptions{}, false, mynode),
 			err:        "spec.nodeName set to itself",
 		},
 		{
@@ -1032,7 +1036,7 @@ func Test_nodePlugin_Admit(t *testing.T) {
 		{
 			name:       "forbid delete of normal pod unbound",
 			podsGetter: existingPods,
-			attributes: admission.NewAttributesRecord(nil, nil, podKind, coreunboundpod.Namespace, coreunboundpod.Name, podResource, "", admission.Delete, &metav1.DeleteOptions{}, false, mynode),
+			attributes: admission.NewAttributesRecord(nil, coreunboundpod, podKind, coreunboundpod.Namespace, coreunboundpod.Name, podResource, "", admission.Delete, &metav1.DeleteOptions{}, false, mynode),
 			err:        "spec.nodeName set to itself",
 		},
 		{
@@ -1078,12 +1082,19 @@ func Test_nodePlugin_Admit(t *testing.T) {
 			err:        "spec.nodeName set to itself",
 		},
 
+		{
+			name:       "forbid delete when the cache still has the previous pod bound to self",
+			podsGetter: existingPods,
+			attributes: admission.NewAttributesRecord(nil, replacement, podKind, replacement.Namespace, replacement.Name, podResource, "", admission.Delete, &metav1.DeleteOptions{}, false, mynode),
+			err:        "spec.nodeName set to itself",
+		},
+
 		// Missing pod
 		{
-			name:       "forbid delete of unknown pod",
-			podsGetter: noExistingPods,
-			attributes: admission.NewAttributesRecord(nil, nil, podKind, coreunboundpod.Namespace, coreunboundpod.Name, podResource, "", admission.Delete, &metav1.DeleteOptions{}, false, mynode),
-			err:        "not found",
+			name:       "forbid delete without a stored pod",
+			podsGetter: existingPods,
+			attributes: admission.NewAttributesRecord(nil, nil, podKind, coremypod.Namespace, coremypod.Name, podResource, "", admission.Delete, &metav1.DeleteOptions{}, false, mynode),
+			err:        "unexpected type",
 		},
 		{
 			name:       "forbid create of eviction for unknown pod",
@@ -2308,6 +2319,57 @@ func Test_nodePlugin_Admit(t *testing.T) {
 		}
 
 		tt.run(t)
+	}
+}
+
+func TestNodeEvictionUIDPrecondition(t *testing.T) {
+	_, pod := makeTestPod("ns", "pod", "mynode", false)
+	index := cache.NewIndexer(cache.MetaNamespaceKeyFunc, nil)
+	if err := index.Add(pod); err != nil {
+		t.Fatal(err)
+	}
+	p := NewPlugin(nodeidentifier.NewDefaultNodeIdentifier())
+	p.podsGetter = corev1lister.NewPodLister(index)
+	node := &user.DefaultInfo{Name: "system:node:mynode", Groups: []string{user.NodesGroup}}
+	pinned := metav1.NewPreconditionDeleteOptions(string(pod.UID))
+
+	for _, tc := range []struct {
+		name    string
+		options *metav1.DeleteOptions
+		want    *metav1.DeleteOptions
+	}{
+		{name: "no options", want: pinned},
+		{name: "matching UID", options: pinned, want: pinned},
+		{name: "replacement UID", options: metav1.NewPreconditionDeleteOptions("replacement-uid")},
+		{
+			name:    "preserve grace period",
+			options: metav1.NewDeleteOptions(10),
+			want:    &metav1.DeleteOptions{GracePeriodSeconds: new(int64(10)), Preconditions: pinned.Preconditions},
+		},
+		{
+			name:    "preserve resource version",
+			options: metav1.NewRVDeletionPrecondition("42"),
+			want:    &metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID, ResourceVersion: new("42")}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eviction := makeTestPodEviction(pod.Name)
+			eviction.DeleteOptions = tc.options.DeepCopy()
+			attrs := admission.NewAttributesRecord(eviction, nil, policy.Kind("Eviction").WithVersion("v1"), pod.Namespace, pod.Name, api.Resource("pods").WithVersion("v1"), "eviction", admission.Create, &metav1.CreateOptions{}, false, node)
+			err := p.Admit(t.Context(), attrs, nil)
+			if tc.want == nil {
+				if err == nil {
+					t.Fatal("accepted an eviction targeting a different pod UID")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.want, eviction.DeleteOptions); diff != "" {
+				t.Errorf("unexpected eviction delete options (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 

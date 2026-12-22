@@ -165,10 +165,16 @@ func (r *EvictionREST) Create(ctx context.Context, name string, obj runtime.Obje
 		shouldRetry = func(err error) bool { return false }
 	}
 
+	// UID mismatches are permanent. Stop before charging a replacement pod's
+	// disruption budget, and avoid retrying the conflict.
+	uidMismatch := goerrors.New("the pod UID does not match the eviction precondition")
 	err = retry.OnError(EvictionsRetry, shouldRetry, func() error {
 		pod, err = getPod(r, ctx, eviction.Name)
 		if err != nil {
 			return err
+		}
+		if pre := originalDeleteOptions.Preconditions; pre != nil && pre.UID != nil && *pre.UID != pod.UID {
+			return uidMismatch
 		}
 
 		// Evicting a terminal pod should result in direct deletion of pod as it already caused disruption by the time we are evicting.
@@ -198,6 +204,8 @@ func (r *EvictionREST) Create(ctx context.Context, name string, obj runtime.Obje
 		return nil
 	})
 	switch {
+	case err == uidMismatch:
+		return nil, errors.NewConflict(api.Resource("pods"), name, err)
 	case err != nil:
 		// this can happen in cases where the PDB can be ignored, but there was a problem issuing the pod delete:
 		// maybe we conflicted too many times or we didn't have permission or something else weird.

@@ -812,6 +812,22 @@ func TestEvictionWithDeleteOptions(t *testing.T) {
 	}
 }
 
+func TestEvictionUIDMismatchBeforePDB(t *testing.T) {
+	pod := validNewPod()
+	pod.UID = "replacement"
+	pod.Status.Phase = api.PodRunning
+	store := &mockStore{pod: pod}
+	client := fake.NewSimpleClientset()
+	eviction := &policy.Eviction{
+		ObjectMeta:    metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace},
+		DeleteOptions: metav1.NewPreconditionDeleteOptions("original"),
+	}
+	_, err := newEvictionStorage(store, client.PolicyV1()).Create(t.Context(), pod.Name, eviction, nil, &metav1.CreateOptions{})
+	if !apierrors.IsConflict(err) || len(client.Actions()) != 0 || store.deleteCount != 0 {
+		t.Fatalf("expected conflict before checking disruption budgets or deleting the replacement, got error %v, actions %v, deletes %d", err, client.Actions(), store.deleteCount)
+	}
+}
+
 func TestEvictionPDBStatus(t *testing.T) {
 	testcases := []struct {
 		name                       string

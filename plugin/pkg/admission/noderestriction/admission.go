@@ -28,6 +28,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/diff"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
@@ -258,13 +259,10 @@ func (p *Plugin) admitPod(nodeName string, a admission.Attributes) error {
 		return p.admitPodCreate(nodeName, a)
 
 	case admission.Delete:
-		// get the existing pod
-		existingPod, err := p.podsGetter.Pods(a.GetNamespace()).Get(a.GetName())
-		if apierrors.IsNotFound(err) {
-			return err
-		}
-		if err != nil {
-			return admission.NewForbidden(a, err)
+		// The informer may still refer to an earlier pod with the same name.
+		existingPod, ok := a.GetOldObject().(*api.Pod)
+		if !ok || existingPod == nil {
+			return admission.NewForbidden(a, fmt.Errorf("unexpected type %T for pod being deleted", a.GetOldObject()))
 		}
 		// only allow a node to delete a pod bound to itself
 		if existingPod.Spec.NodeName != nodeName {
@@ -440,6 +438,19 @@ func (p *Plugin) admitPodEviction(nodeName string, a admission.Attributes) error
 		if existingPod.Spec.NodeName != nodeName {
 			return admission.NewForbidden(a, fmt.Errorf("node %s can only evict pods with spec.nodeName set to itself", nodeName))
 		}
+		// Eviction is a create request. Pin the subsequent delete to the pod
+		// checked here so a replacement cannot inherit this authorization.
+		if eviction.DeleteOptions == nil {
+			eviction.DeleteOptions = &metav1.DeleteOptions{}
+		}
+		if eviction.DeleteOptions.Preconditions == nil {
+			eviction.DeleteOptions.Preconditions = &metav1.Preconditions{}
+		}
+		preconditions := eviction.DeleteOptions.Preconditions
+		if preconditions.UID != nil && *preconditions.UID != existingPod.UID {
+			return admission.NewForbidden(a, fmt.Errorf("eviction UID precondition does not match the pod assigned to node %q", nodeName))
+		}
+		preconditions.UID = new(existingPod.UID)
 		return nil
 
 	default:
