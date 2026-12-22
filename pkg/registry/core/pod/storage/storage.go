@@ -28,12 +28,17 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	apimachineryvalidation "k8s.io/apimachinery/pkg/api/validation"
+	metainternalversion "k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
+	"k8s.io/apiserver/pkg/endpoints/filters"
+	"k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/generic"
 	genericregistry "k8s.io/apiserver/pkg/registry/generic/registry"
 	"k8s.io/apiserver/pkg/registry/rest"
@@ -45,6 +50,7 @@ import (
 	podutil "k8s.io/kubernetes/pkg/api/pod"
 	api "k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/apis/core/validation"
+	"k8s.io/kubernetes/pkg/auth/nodeidentifier"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/client"
 	"k8s.io/kubernetes/pkg/printers"
@@ -52,6 +58,7 @@ import (
 	printerstorage "k8s.io/kubernetes/pkg/printers/storage"
 	registrypod "k8s.io/kubernetes/pkg/registry/core/pod"
 	podrest "k8s.io/kubernetes/pkg/registry/core/pod/rest"
+	"k8s.io/kubernetes/plugin/pkg/auth/authorizer/node"
 )
 
 // PodStorage includes storage for pods and all sub resources
@@ -75,6 +82,7 @@ type PodStorage struct {
 type REST struct {
 	*genericregistry.Store
 	proxyTransport http.RoundTripper
+	authorizer     authorizer.UnconditionalAuthorizer
 }
 
 // NewStorage returns a RESTStorage object that will work against pods.
@@ -121,7 +129,7 @@ func NewStorage(optsGetter generic.RESTOptionsGetter, k client.ConnectionInfoGet
 
 	bindingREST := &BindingREST{store: store}
 	return PodStorage{
-		Pod:                 &REST{store, proxyTransport},
+		Pod:                 &REST{Store: store, proxyTransport: proxyTransport, authorizer: authorizer},
 		Binding:             &BindingREST{store: store},
 		LegacyBinding:       &LegacyBindingREST{bindingREST},
 		Eviction:            newEvictionStorage(&evictionStore, podDisruptionBudgetClient),
@@ -135,6 +143,66 @@ func NewStorage(optsGetter generic.RESTOptionsGetter, k client.ConnectionInfoGet
 		Attach:              &podrest.AttachREST{Store: store, KubeletConn: k, Authorizer: authorizer},
 		PortForward:         &podrest.PortForwardREST{Store: store, KubeletConn: k, Authorizer: authorizer},
 	}, nil
+}
+
+// The node graph is keyed by namespace and name. A replacement Pod may already
+// be in storage before the graph observes the previous Pod's deletion.
+func (r *REST) Get(ctx context.Context, name string, options *metav1.GetOptions) (runtime.Object, error) {
+	obj, err := r.Store.Get(ctx, name, options)
+	if err != nil {
+		return nil, err
+	}
+	u, _ := request.UserFrom(ctx)
+	nodeName, isNode := nodeidentifier.NewDefaultNodeIdentifier().NodeIdentity(u)
+	if isNode && obj.(*api.Pod).Spec.NodeName != nodeName && !r.hasIndependentReadAccess(ctx) {
+		return nil, errors.NewForbidden(api.Resource("pods"), name, fmt.Errorf("pod is not assigned to node %q", nodeName))
+	}
+	return obj, nil
+}
+
+func (r *REST) hasIndependentReadAccess(ctx context.Context) bool {
+	if r.authorizer == nil {
+		return false
+	}
+	attrs, err := filters.GetAuthorizerAttributes(ctx)
+	if err != nil {
+		return false
+	}
+	decision, _, err := r.authorizer.Authorize(node.WithoutNodePodRead(ctx), attrs)
+	return err == nil && decision == authorizer.DecisionAllow
+}
+
+// A name selector alone can match successive Pods assigned to different nodes.
+// Apply the node constraint in storage so it covers the entire watch stream.
+func (r *REST) nodeListOptions(ctx context.Context, options *metainternalversion.ListOptions) *metainternalversion.ListOptions {
+	if options == nil || options.FieldSelector == nil {
+		return options
+	}
+	if _, named := options.FieldSelector.RequiresExactMatch("metadata.name"); !named {
+		return options
+	}
+	u, _ := request.UserFrom(ctx)
+	nodeName, isNode := nodeidentifier.NewDefaultNodeIdentifier().NodeIdentity(u)
+	if !isNode {
+		return options
+	}
+	if selected, ok := options.FieldSelector.RequiresExactMatch("spec.nodeName"); ok && selected == nodeName {
+		return options
+	}
+	if r.hasIndependentReadAccess(ctx) {
+		return options
+	}
+	scoped := *options
+	scoped.FieldSelector = fields.AndSelectors(options.FieldSelector, fields.OneTermEqualSelector("spec.nodeName", nodeName))
+	return &scoped
+}
+
+func (r *REST) List(ctx context.Context, options *metainternalversion.ListOptions) (runtime.Object, error) {
+	return r.Store.List(ctx, r.nodeListOptions(ctx, options))
+}
+
+func (r *REST) Watch(ctx context.Context, options *metainternalversion.ListOptions) (watch.Interface, error) {
+	return r.Store.Watch(ctx, r.nodeListOptions(ctx, options))
 }
 
 // Implement Redirector.

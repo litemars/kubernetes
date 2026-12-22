@@ -32,11 +32,16 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	apivalidation "k8s.io/apimachinery/pkg/api/validation"
+	metainternalversion "k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/apiserver/pkg/authentication/user"
+	"k8s.io/apiserver/pkg/authorization/authorizer"
+	"k8s.io/apiserver/pkg/endpoints/filters"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/generic"
 	genericregistry "k8s.io/apiserver/pkg/registry/generic/registry"
@@ -49,9 +54,11 @@ import (
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	podtest "k8s.io/kubernetes/pkg/api/pod/testing"
 	api "k8s.io/kubernetes/pkg/apis/core"
+	"k8s.io/kubernetes/pkg/auth/nodeidentifier"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/registry/registrytest"
 	"k8s.io/kubernetes/pkg/securitycontext"
+	"k8s.io/kubernetes/plugin/pkg/auth/authorizer/node"
 	"k8s.io/utils/ptr"
 )
 
@@ -417,6 +424,109 @@ func TestGet(t *testing.T) {
 	defer storage.Store.DestroyFunc()
 	test := genericregistrytest.New(t, storage.Store)
 	test.TestGet(validNewPod())
+}
+
+func TestNodePodReadAfterNameReuse(t *testing.T) {
+	storage, _, _, server := newStorage(t)
+	defer server.Terminate(t)
+	defer storage.Store.DestroyFunc()
+	ctx := genericregistrytest.NewNamespaceScopeContext(storage.Store, metav1.NamespaceDefault)
+	create := func(nodeName string) *api.Pod {
+		t.Helper()
+		p := validNewPod()
+		p.Spec.NodeName = nodeName
+		obj, err := storage.Create(ctx, p, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return obj.(*api.Pod)
+	}
+	old := create("node-a")
+	replace := func(nodeName string) *api.Pod {
+		t.Helper()
+		if _, _, err := storage.Delete(ctx, old.Name, rest.ValidateAllObjectFunc, metav1.NewDeleteOptions(0)); err != nil {
+			t.Fatal(err)
+		}
+		return create(nodeName)
+	}
+
+	// Leave the graph at its original state while storage advances.
+	graph := node.NewGraph()
+	graph.AddPod(&v1.Pod{ObjectMeta: old.ObjectMeta, Spec: v1.PodSpec{NodeName: old.Spec.NodeName}})
+	storage.authorizer = node.NewAuthorizer(graph, nodeidentifier.NewDefaultNodeIdentifier(), nil)
+	nodeCtx := genericapirequest.WithUser(ctx, &user.DefaultInfo{Name: "system:node:node-a", Groups: []string{user.NodesGroup}})
+	selector := fields.OneTermEqualSelector("metadata.name", old.Name)
+	authorized := func(verb string) context.Context {
+		t.Helper()
+		info := &genericapirequest.RequestInfo{IsResourceRequest: true, Verb: verb, Resource: "pods", Name: old.Name, Namespace: old.Namespace}
+		if verb != "get" {
+			info.FieldSelector = selector.String()
+		}
+		requestCtx := genericapirequest.WithRequestInfo(nodeCtx, info)
+		attrs, err := filters.GetAuthorizerAttributes(requestCtx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decision, _, err := storage.authorizer.Authorize(requestCtx, attrs); err != nil || decision != authorizer.DecisionAllow {
+			t.Fatalf("expected initial %s authorization, got %v, %v", verb, decision, err)
+		}
+		return requestCtx
+	}
+	opts := &metainternalversion.ListOptions{FieldSelector: selector}
+	w, err := storage.Watch(authorized("watch"), &metainternalversion.ListOptions{FieldSelector: selector, ResourceVersion: old.ResourceVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	current := replace("node-b")
+	getCtx, listCtx := authorized("get"), authorized("list")
+	if obj, err := storage.Get(getCtx, old.Name, &metav1.GetOptions{}); !errors.IsForbidden(err) || obj != nil {
+		t.Fatalf("expected forbidden without a Pod, got %T, %v", obj, err)
+	}
+	if list, err := storage.List(listCtx, opts); err != nil || len(list.(*api.PodList).Items) != 0 {
+		t.Fatalf("expected an empty list, got %v, %v", list, err)
+	}
+
+	// A separate grant still applies to the same request and the original selector.
+	storage.authorizer = authorizer.AuthorizerFunc(func(_ context.Context, a authorizer.Attributes) (authorizer.Decision, string, error) {
+		if a.GetUser().GetName() != "system:node:node-a" || a.GetNamespace() != current.Namespace || a.GetName() != current.Name {
+			t.Fatal("independent authorization lost the original request identity")
+		}
+		return authorizer.DecisionAllow, "", nil
+	})
+	if obj, err := storage.Get(getCtx, old.Name, &metav1.GetOptions{}); err != nil || obj.(*api.Pod).UID != current.UID {
+		t.Fatalf("expected independent get grant for replacement, got %v, %v", obj, err)
+	}
+	if list, err := storage.List(listCtx, opts); err != nil || len(list.(*api.PodList).Items) != 1 {
+		t.Fatalf("expected independent list grant for replacement, got %v, %v", list, err)
+	}
+
+	// The next allowed event bounds the check without relying on a quiet period.
+	last := replace("node-a")
+	timeout := time.After(5 * time.Second)
+	sawDelete := false
+	for {
+		select {
+		case event := <-w.ResultChan():
+			p, ok := event.Object.(*api.Pod)
+			if !ok {
+				t.Fatalf("expected a Pod event, got %v", event)
+			}
+			switch p.UID {
+			case old.UID:
+				sawDelete = sawDelete || event.Type == watch.Deleted
+			case last.UID:
+				if !sawDelete || event.Type != watch.Added {
+					t.Fatal("expected deletion and creation events for node-a")
+				}
+				return
+			default:
+				t.Fatalf("node-a received %s for Pod %s assigned to %q", event.Type, p.UID, p.Spec.NodeName)
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for the next Pod assigned to node-a")
+		}
+	}
 }
 
 func TestList(t *testing.T) {

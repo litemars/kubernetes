@@ -158,6 +158,9 @@ func (r *NodeAuthorizer) Authorize(ctx context.Context, attrs authorizer.Attribu
 		case nodeResource:
 			return r.authorizeNode(nodeName, attrs)
 		case podResource:
+			if attrs.IsReadOnly() && ctx.Value(skipPodReadKey{}) != nil {
+				return authorizer.DecisionNoOpinion, "", nil
+			}
 			return r.authorizePod(nodeName, attrs)
 		case pcrResource:
 			if r.features.Enabled(features.PodCertificateRequest) {
@@ -457,12 +460,21 @@ func (r *NodeAuthorizer) authorizeNode(nodeName string, attrs authorizer.Attribu
 	return authorizer.DecisionNoOpinion, "", nil
 }
 
+type skipPodReadKey struct{}
+
+// WithoutNodePodRead lets Pod storage check for independent grants, such as RBAC,
+// without relying on the same potentially stale relationship a second time.
+func WithoutNodePodRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipPodReadKey{}, true)
+}
+
 // authorizePod authorizes node requests to Pod API objects
 func (r *NodeAuthorizer) authorizePod(nodeName string, attrs authorizer.Attributes) (authorizer.Decision, string, error) {
 	switch attrs.GetSubresource() {
 	case "":
 		switch attrs.GetVerb() {
 		case "get":
+			// Pod storage verifies the assignment of the object actually returned.
 			return r.authorizeGet(nodeName, podVertexType, attrs)
 
 		case "list", "watch":
@@ -473,7 +485,8 @@ func (r *NodeAuthorizer) authorizePod(nodeName string, attrs authorizer.Attribut
 					return authorizer.DecisionAllow, "", nil
 				}
 			}
-			// allow a read of a single pod known to be related to the node
+			// Pod storage also restricts named lists and watches to this node
+			// so the grant cannot outlive the relationship on name reuse.
 			if attrs.GetName() != "" {
 				return r.authorize(nodeName, podVertexType, attrs)
 			}
